@@ -218,9 +218,9 @@ async def handle_light_category(message: types.Message, state: FSMContext) -> No
     await state.update_data(category=message.text.strip())
     data = await state.get_data()
     description = data.get("product_name", "")
-    results = list(classify_description(description))
-    if results and results[0].probability >= 0.85:
-        await respond_with_results(message, results, data, completeness=0.6)
+    report = classify_description(description, _features_from_light_data(data))
+    if report.primary.probability >= 0.85:
+        await respond_with_results(message, report, data)
         await state.clear()
         return
     await message.answer("Назначение товара?", reply_markup=types.ReplyKeyboardRemove())
@@ -267,8 +267,8 @@ async def handle_light_extra(message: types.Message, state: FSMContext) -> None:
             ],
         )
     )
-    results = list(classify_description(description))
-    await respond_with_results(message, results, data, completeness=0.95)
+    report = classify_description(description, _features_from_light_data(data))
+    await respond_with_results(message, report, data)
     await state.clear()
 
 
@@ -278,23 +278,63 @@ async def handle_expert_description(message: types.Message, state: FSMContext) -
         await message.answer("Пожалуйста, отправьте текстовое описание.")
         return
     await state.update_data(description=description)
-    results = list(classify_description(description))
-    await respond_with_results(message, results, {"description": description}, completeness=0.9)
+    report = classify_description(description)
+    await respond_with_results(message, report, {"description": description})
     await state.clear()
 
 
+def _features_from_light_data(data: dict[str, Any]) -> dict[str, Any]:
+    category_raw = data.get("category")
+    group_map = {
+        "Группа 01": "продукты питания",
+        "Группа 08": "продукты питания",
+        "Группа 10": "продукты питания",
+        "Группа 44": "сырье",
+        "Группа 47": "сырье",
+    }
+    category = group_map.get(category_raw, category_raw)
+    return {
+        "category": category,
+        "purpose": data.get("purpose"),
+        "material": data.get("material"),
+        "processing": data.get("form"),
+        "qualitative": [
+            value
+            for value in [data.get("packaging"), data.get("extra")]
+            if value
+        ],
+    }
+
+
 async def respond_with_results(
-    message: types.Message, results: list[Any], data: dict[str, Any], completeness: float
+    message: types.Message, report: Any, data: dict[str, Any]
 ) -> None:
     payload = json.dumps(data, ensure_ascii=False)
     save_query(message.chat.id, data.get("product_name", data.get("description", "")), payload)
     lines = ["На основании введённых данных предложены коды:"]
-    for result in results:
+    primary = report.primary
+    lines.append(
+        f"Наиболее вероятный код: {primary.code} – «{primary.title}» "
+        f"(вероятность {round(primary.probability * 100)} %)."
+    )
+    save_history(message.chat.id, primary.code, primary.title, primary.probability)
+
+    if report.alternatives:
+        lines.append("Альтернативные коды:")
+        for result in report.alternatives:
+            lines.append(
+                f"{result.code} – «{result.title}» "
+                f"(вероятность {round(result.probability * 100)} %)."
+            )
+            save_history(message.chat.id, result.code, result.title, result.probability)
+
+    lines.append(primary.explanation)
+    if report.alternatives:
         lines.append(
-            f"{result.code} – «{result.title}» (вероятность {round(result.probability * 100)} %)."
+            "Почему альтернативы менее предпочтительны: "
+            "совпадений признаков меньше либо отсутствуют ключевые признаки."
         )
-        save_history(message.chat.id, result.code, result.title, result.probability)
-    lines.append(risk_message(results[0].probability, completeness))
+    lines.append(risk_message(primary.probability, report.features.completeness))
     await message.answer("\n".join(lines), reply_markup=types.ReplyKeyboardRemove())
 
 
